@@ -1,0 +1,9 @@
+config BR2_PACKAGE_BRISA_USB
+	bool "brisa-usb"
+	depends on BR2_PACKAGE_XORG7
+	select BR2_PACKAGE_XLIB_LIBX11
+	select BR2_PACKAGE_CAIRO
+	select BR2_PACKAGE_UMTPRD
+	help
+	  Brisa USB (A14, 24/12): modos de conexão USB como no Android. Aviso "Conectado ao computador" (usb-aviso),
+	  app "Teclado e touchpad" (touchpad-pc, HID pelo /dev/hidg0) e o teste usb-teste. O usb-modo fica no overlay.

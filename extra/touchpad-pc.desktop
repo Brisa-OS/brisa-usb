@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Teclado e touchpad
+Comment=Use o tablet como teclado e touchpad do computador, pelo cabo USB.
+Name[en]=Keyboard and touchpad
+Comment[en]=Use the tablet as the computer's keyboard and touchpad, over the USB cable.
+X-Categoria=Utilitários
+Exec=unico 'touchpad-pc' touchpad-pc

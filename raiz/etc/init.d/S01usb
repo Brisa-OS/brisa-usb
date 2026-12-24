@@ -1,0 +1,5 @@
+#!/bin/sh
+# S01usb (23/12): porta USB no modo padrão (usb-modo rede: console ttyGS0 + rede usb0 192.168.7.2/30), o mais cedo
+# possível, para o console pelo cabo valer desde o começo do boot (o log anterior é repetido ao registrar o console).
+case "$1" in start|restart) /usr/bin/usb-modo rede >/dev/null 2>&1 ;; esac
+exit 0

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Serviço do aviso "Conectado ao computador" (A14, 24/12): o .xinitrc roda /usr/lib/estacao/servicos/* no começo da
+# sessão (todas as interfaces). O vigia é instância única (flock) e dorme em poll() no estado do UDC.
+command -v usb-aviso > /dev/null 2>&1 || exit 0
+usb-aviso --vigia < /dev/null > /dev/null 2>&1 &
+exit 0

@@ -1,0 +1,206 @@
+#!/bin/sh
+# usb-modo (23/12; modos A14 24/12, docs/28): modo da porta USB do tablet (gadget por configfs/libcomposite), como os
+# "modos de conexão USB" do Android. Um modo por vez; o console ACM (ttyGS0 -> /dev/ttyACM0 no PC) fica em TODOS
+# (último recurso: console de emergência).
+#   usb-modo carga      só carregar: só o console ACM (sem rede, sem arquivos). Gadget sem função nenhuma não liga
+#                       no UDC e deixaria o tablet sem console; o ACM não muda nada para quem só quer carregar.
+#   usb-modo arquivos   console + MTP (umtprd pela FunctionFS): "Tablet" = /root e "Cartão" = /mnt/cartao, sem
+#                       desmontar nada. SEM a rede: o MUSB do A13 tem 5 endpoints de cada lado e ACM (2 IN) + ECM
+#                       (2 IN) + MTP (2 IN) = 6 IN; o ssh-tablet.sh cai para o Wi-Fi.
+#   usb-modo rede       console + rede CDC-ECM (usb0 = 192.168.7.2/30; o notebook fica em 192.168.7.1 pelo perfil
+#                       "brisa-cabo", achado pelo MAC 02:b7:15:a1:3a:01). Com usb_internet=1 (Configurações → USB),
+#                       rota padrão de reserva pelo usb0 (métrica 500: o Wi-Fi, métrica 0, continua na frente) e o DNS
+#                       192.168.7.1 no fim do resolv.conf (o PC precisa compartilhar a internet: docs/03 24/12).
+#   usb-modo hid        console + rede + HID (teclado + mouse num relatório só, IDs 1 e 2: /dev/hidg0) para o app
+#                       "Teclado e touchpad" (touchpad-pc). 5 IN: cabe.
+#   usb-modo estado     modo, padrão, controlador (UDC), conectado (configured), funções, usb0
+#   usb-modo padrao [M] mostra/grava o modo lembrado (usb_padrao no estacao.conf; aplicado ao conectar num PC pelo
+#                       usb-aviso; o boot sempre sobe em "rede", para o console e a rede do cabo valerem desde o início)
+#   usb-modo internet   reaplica a rota/DNS de reserva conforme usb_internet
+# Troca ao vivo: desliga o UDC, troca os links da configuração, religa. Se o modo novo não ligar, volta para "rede".
+# Mesmo VID:PID do g_serial (0525:a4a7) em todos os modos: a regra do notebook contra o ModemManager e o entra-fel.sh
+# continuam valendo; o bcdDevice muda por modo (0x0110 carga, 0x0120 arquivos, 0x0130 rede, 0x0140 hid) para o Windows
+# não reaproveitar o driver de outro conjunto de interfaces com o mesmo VID:PID.
+# Kernel sem configfs de gadget (o K0 da NAND, com o g_serial legado, num boot degradado): não faz nada.
+G=/sys/kernel/config/usb_gadget/brisa
+C=$G/configs/c.1
+IP=192.168.7.2/30
+GW=192.168.7.1
+FFS=/dev/ffs-mtp
+CONF=${USB_CONF:-/mnt/sd/estacao.conf}
+LOG=/tmp/usb-modo.log
+RESOLV=/etc/resolv.conf
+
+log() { read up _ < /proc/uptime; echo "${up%.*} $*" >> $LOG; }
+conf() {   # conf chave padrão  (builtins: sem processos)
+  _v=$2
+  [ -r "$CONF" ] && while IFS='=' read -r _k _x; do [ "$_k" = "$1" ] && _v=$_x; done < "$CONF"
+  echo "$_v"
+}
+conf_grava() {
+  [ -w "${CONF%/*}" ] || return 1
+  if grep -q "^$1=" "$CONF" 2>/dev/null; then sed -i "s|^$1=.*|$1=$2|" "$CONF"; else echo "$1=$2" >> "$CONF"; fi
+}
+cfgfs() {
+  [ -d /sys/kernel/config/usb_gadget ] || mount -t configfs none /sys/kernel/config 2>/dev/null
+  [ -d /sys/kernel/config/usb_gadget ]
+}
+# relatório HID: teclado (ID 1: modificadores, reservado, 6 teclas; saída = LEDs) + mouse (ID 2: 3 botões, X, Y, roda)
+hid_desc() {   # um printf só: o configfs guarda só a última escrita (cada printf separado = um write)
+  printf '\005\001\011\006\241\001\205\001\005\007\031\340\051\347\025\000\045\001\165\001\225\010\201\002\225\001\165\010\201\003\225\005\165\001\005\010\031\001\051\005\221\002\225\001\165\003\221\003\225\006\165\010\025\000\045\145\005\007\031\000\051\145\201\000\300\005\001\011\002\241\001\205\002\011\001\241\000\005\011\031\001\051\003\025\000\045\001\225\003\165\001\201\002\225\001\165\005\201\003\005\001\011\060\011\061\011\070\025\201\045\177\165\010\225\003\201\006\300\300'
+}
+cria() {
+  [ -d $G ] && return 0
+  mkdir $G || return 1
+  echo 0x0525 > $G/idVendor; echo 0xa4a7 > $G/idProduct
+  mkdir -p $G/strings/0x409
+  echo "Brisa" > $G/strings/0x409/manufacturer; echo "Brisa OS (tablet)" > $G/strings/0x409/product
+  echo "ainol-novo7" > $G/strings/0x409/serialnumber
+  mkdir $G/functions/acm.GS0 $G/functions/ecm.usb0
+  echo 02:b7:15:a1:3a:02 > $G/functions/ecm.usb0/dev_addr
+  echo 02:b7:15:a1:3a:01 > $G/functions/ecm.usb0/host_addr
+  mkdir -p $C/strings/0x409
+  echo 500 > $C/MaxPower
+}
+cria_hid() {   # (re)grava o relatório a cada vez (só dá para mudar com a função fora da configuração)
+  [ -d $G/functions/hid.usb0 ] || mkdir $G/functions/hid.usb0 || return 1
+  echo 0 > $G/functions/hid.usb0/protocol; echo 0 > $G/functions/hid.usb0/subclass
+  echo 9 > $G/functions/hid.usb0/report_length
+  hid_desc > $G/functions/hid.usb0/report_desc
+}
+cria_ffs() {
+  [ -d $G/functions/ffs.mtp ] || mkdir $G/functions/ffs.mtp || return 1
+  [ -d $FFS ] || mkdir -p $FFS
+  grep -q " $FFS functionfs" /proc/mounts || mount -t functionfs mtp $FFS
+}
+udc_desliga() {
+  read _u < $G/UDC 2>/dev/null
+  [ -n "$_u" ] && echo "" > $G/UDC 2>/dev/null
+  for _l in $C/*.*; do [ -L "$_l" ] && rm "$_l"; done
+}
+mtp_para() {
+  killall umtprd 2>/dev/null || return 0
+  _n=0; while pidof umtprd >/dev/null && [ $_n -lt 30 ]; do sleep 0.1; _n=$((_n + 1)); done
+  killall -9 umtprd 2>/dev/null
+  return 0
+}
+mtp_conf() {
+  cat <<EOF
+loop_on_disconnect 1
+show_hidden_files 0
+umask 022
+storage "/root" "Tablet" "rw"
+EOF
+  grep -q " /mnt/cartao " /proc/mounts && echo 'storage "/mnt/cartao" "Cartão" "rw,removable"'
+  cat <<EOF
+manufacturer "Brisa"
+product "Brisa OS (tablet)"
+serial "ainol-novo7"
+firmware_version "1.0"
+interface "MTP"
+usb_vendor_id 0x0525
+usb_product_id 0xa4a7
+usb_class 0x6
+usb_subclass 0x1
+usb_protocol 0x1
+usb_dev_version 0x0120
+usb_functionfs_mode 0x1
+usb_dev_path "$FFS/ep0"
+usb_epin_path "$FFS/ep1"
+usb_epout_path "$FFS/ep2"
+usb_epint_path "$FFS/ep3"
+usb_max_packet_size 0x200
+EOF
+}
+mtp_inicia() {
+  command -v umtprd >/dev/null || { echo "umtprd não instalado"; return 1; }
+  cria_ffs || return 1
+  mtp_conf > /tmp/umtprd.conf
+  # fecha os fds herdados (trava de testes: o flock do BusyBox não fecha no exec; docs/30 23/12)
+  umtprd -conf /tmp/umtprd.conf </dev/null >/tmp/umtprd.log 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- &
+  _n=0; while [ ! -e $FFS/ep1 ] && [ $_n -lt 50 ]; do sleep 0.1; _n=$((_n + 1)); done
+  [ -e $FFS/ep1 ]
+}
+ip_usb0() {
+  [ -d /sys/class/net/usb0 ] || return 0
+  ip addr flush dev usb0 2>/dev/null; ip addr add $IP dev usb0 && ip link set usb0 up
+}
+internet() {   # rota/DNS de reserva pelo cabo (só com a rede no gadget e usb_internet=1)
+  _rede=0; [ -L $C/ecm.usb0 ] && _rede=1
+  if [ $_rede = 1 ] && [ "$(conf usb_internet 0)" = 1 ]; then
+    ip route replace default via $GW dev usb0 metric 500 2>/dev/null
+    grep -q "# usb0\$" $RESOLV 2>/dev/null || echo "nameserver $GW # usb0" >> $RESOLV
+  else
+    ip route del default via $GW dev usb0 metric 500 2>/dev/null
+    if grep -q "# usb0\$" $RESOLV 2>/dev/null; then
+      _t=$(grep -v "# usb0\$" $RESOLV); echo "$_t" > $RESOLV
+    fi
+  fi
+  return 0
+}
+# liga <modo>: monta os links do modo e liga o UDC; devolve 0 se o UDC aceitou
+liga() {
+  case "$1" in
+  carga)    _f="acm.GS0"; _bcd=0x0110 ;;
+  arquivos) _f="acm.GS0 ffs.mtp"; _bcd=0x0120 ;;
+  rede)     _f="acm.GS0 ecm.usb0"; _bcd=0x0130 ;;
+  hid)      _f="acm.GS0 ecm.usb0 hid.usb0"; _bcd=0x0140 ;;
+  *) return 1 ;;
+  esac
+  echo $_bcd > $G/bcdDevice
+  echo "Brisa: $1" > $C/strings/0x409/configuration
+  [ "$1" = hid ] && { cria_hid || return 1; }
+  if [ "$1" = arquivos ]; then mtp_inicia || { log "umtprd não subiu"; return 1; }; fi
+  for _x in $_f; do ln -s $G/functions/$_x $C/ || return 1; done
+  for _u in /sys/class/udc/*; do [ -e "$_u" ] && { echo "${_u##*/}" > $G/UDC 2>/dev/null; break; }; done
+  read _u < $G/UDC 2>/dev/null
+  [ -n "$_u" ]
+}
+troca() {
+  cfgfs || { echo "sem configfs de gadget (kernel sem usb-modo): nada a fazer"; exit 0; }
+  cria || exit 1
+  _atual=$(cat /tmp/usb-modo 2>/dev/null)
+  read _u < $G/UDC 2>/dev/null
+  if [ "$_atual" = "$1" ] && [ -n "$_u" ]; then   # já está: só confere a rede
+    case "$1" in rede|hid) ip_usb0; internet ;; esac
+    return 0
+  fi
+  read up _ < /proc/uptime; echo "${up%.*}" > /tmp/usb-modo.troca   # o usb-aviso ignora a reconexão causada pela troca
+  udc_desliga; mtp_para
+  if liga "$1"; then
+    echo "$1" > /tmp/usb-modo; log "modo $1 (era ${_atual:-nenhum})"; _ok=0
+  else
+    log "modo $1 FALHOU; volta para rede"; echo "modo $1 falhou; voltando para rede" >&2
+    udc_desliga; mtp_para; liga rede; echo rede > /tmp/usb-modo; _ok=3
+  fi
+  read up _ < /proc/uptime; echo "${up%.*}" > /tmp/usb-modo.troca
+  case "$(cat /tmp/usb-modo)" in rede|hid) ip_usb0 ;; esac
+  internet
+  return $_ok
+}
+# trava: uma troca por vez (Configurações, aviso e testes ao mesmo tempo); fds da trava fechados nos filhos
+trava() { exec 8>/tmp/usb-modo.lock; flock 8; }
+
+case "$1" in
+carga|arquivos|rede|hid) trava; troca "$1"; exit $? ;;
+estado)
+  m=$(cat /tmp/usb-modo 2>/dev/null); echo "modo: ${m:-nenhum}"
+  echo "padrao: $(conf usb_padrao rede)"
+  echo "udc: $(cat $G/UDC 2>/dev/null)"
+  s=""; for u in /sys/class/udc/*/state; do [ -r "$u" ] && read s < "$u"; done
+  echo "estado: ${s:-?}"; [ "$s" = configured ] && echo "conectado: sim" || echo "conectado: não"
+  f=""; for l in $C/*.*; do [ -L "$l" ] && f="$f ${l##*/}"; done; echo "funcoes:${f:- nenhuma}"
+  [ -d /sys/class/net/usb0 ] && echo "usb0: $(cat /sys/class/net/usb0/operstate) portadora=$(cat /sys/class/net/usb0/carrier 2>/dev/null)"
+  echo "internet: $(conf usb_internet 0)"
+  pidof umtprd >/dev/null && echo "mtp: rodando"
+  [ -e /dev/hidg0 ] && echo "hid: /dev/hidg0"
+  ;;
+padrao)
+  case "$2" in
+  "") conf usb_padrao rede ;;
+  carga|arquivos|rede|hid) conf_grava usb_padrao "$2" ;;
+  *) echo "uso: usb-modo padrao [carga|arquivos|rede|hid]"; exit 1 ;;
+  esac ;;
+internet) [ -n "$2" ] && conf_grava usb_internet "$2"; internet ;;
+*) echo "uso: usb-modo carga|arquivos|rede|hid|estado|padrao [modo]|internet [0|1]"; exit 1 ;;
+esac

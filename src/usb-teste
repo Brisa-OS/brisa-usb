@@ -1,0 +1,150 @@
+#!/bin/sh
+# usb-teste (24/12, A14): teste automático, no tablet, dos modos USB (o lado do PC é o scripts/teste-usb.sh do notebook).
+#   usb-teste modos     troca carga → arquivos → hid → rede e confere funções, UDC, console, usb0, umtprd, hidg0, falha
+#                       que volta para rede, rota de internet; termina SEMPRE em "rede"
+#   usb-teste app       app "Teclado e touchpad" com relatórios num arquivo (TOUCHPAD_SAIDA): arrastar, tocar, rolar,
+#                       botões, texto pelo teclado do X (xdotool), layout, repouso, SIGTERM
+#   usb-teste aviso     painel "Conectado ao computador" (tocar Carregar troca o modo e o padrão) e o vigia (religar o
+#                       UDC sem troca abre o painel), repouso do vigia
+#   usb-teste [tudo]    os três
+# Relatório: /tmp/usb-teste.txt (PASSOU/FALHOU por passo). Rodar pela trava e pelo Wi-Fi (o cabo cai nas trocas):
+#   TABLET_VIA=wifi scripts/ssh-tablet.sh 'timeout 400 flock /tmp/tablet-teste.lock timeout 380 usb-teste'
+exec 3>&- 4>&- 5>&- 6>&- 7>&- 9>&-   # fds da trava (o flock do BusyBox não fecha no exec; docs/30 23/12)
+export DISPLAY=${DISPLAY:-:0} LANG=C.UTF-8 LC_ALL=C.UTF-8   # xdotool type com acento precisa de locale UTF-8
+R=/tmp/usb-teste.txt; OK=0; FALHA=0
+passo() {   # passo ID "descrição" condição(0/1) "detalhe"
+  if [ "$3" = 0 ]; then OK=$((OK + 1)); echo "PASSOU $1 $2 ${4:+($4)}" >> $R; else FALHA=$((FALHA + 1)); echo "FALHOU $1 $2 ${4:+($4)}" >> $R; fi
+}
+ok() { [ "$1" ] && echo 0 || echo 1; }
+G=/sys/kernel/config/usb_gadget/brisa
+funcoes() { f=""; for l in $G/configs/c.1/*.*; do [ -L "$l" ] && f="$f ${l##*/}"; done; echo "${f# }"; }
+estado_udc() { s=""; for u in /sys/class/udc/*/state; do [ -r "$u" ] && read s < "$u"; done; echo "$s"; }
+espera_conf() { n=0; while [ "$(estado_udc)" != configured ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done; }
+tiques() { set -- $(cat /proc/$1/stat 2>/dev/null); echo $(( ${14:-0} + ${15:-0} )); }
+
+modos() {
+  usb-modo rede >/dev/null 2>&1
+  t0=$(date +%s)
+  usb-modo carga; rc=$?; espera_conf
+  passo M1 "carga: só o console ACM" $(ok "$([ $rc = 0 ] && [ "$(funcoes)" = acm.GS0 ] && echo s)") "rc=$rc funções=$(funcoes) udc=$(estado_udc)"
+  passo M2 "carga: console ttyGS0 existe" $(ok "$([ -c /dev/ttyGS0 ] && echo s)")
+  usb-modo arquivos; rc=$?; espera_conf; sleep 1
+  passo M3 "arquivos: console + MTP (umtprd)" $(ok "$([ $rc = 0 ] && [ "$(funcoes)" = "acm.GS0 ffs.mtp" ] && pidof umtprd >/dev/null && echo s)") "rc=$rc funções=$(funcoes) udc=$(estado_udc)"
+  grep -q 'storage "/root"' /tmp/umtprd.conf && grep -q 'storage "/mnt/cartao"' /tmp/umtprd.conf; a=$?
+  passo M4 "arquivos: Tablet (/root) e Cartão no MTP, sem desmontar" $a "$(grep -c " /mnt/cartao " /proc/mounts) montagem do cartão"
+  usb-modo hid; rc=$?; espera_conf
+  passo M5 "hid: console + rede + HID (/dev/hidg0)" $(ok "$([ $rc = 0 ] && [ "$(funcoes)" = "acm.GS0 ecm.usb0 hid.usb0" ] && [ -c /dev/hidg0 ] && ! pidof umtprd >/dev/null && echo s)") "rc=$rc funções=$(funcoes)"
+  usb-modo rede; rc=$?; espera_conf; sleep 1
+  passo M6 "rede: console + ECM, usb0 192.168.7.2" $(ok "$([ $rc = 0 ] && [ "$(funcoes)" = "acm.GS0 ecm.usb0" ] && ip addr show usb0 | grep -q 192.168.7.2 && echo s)") "rc=$rc funções=$(funcoes)"
+  t1=$(date +%s)
+  passo M7 "4 trocas ao vivo sem reiniciar" $(ok "$([ $((t1 - t0)) -lt 30 ] && echo s)") "$((t1 - t0)) s"
+  # falha controlada: sem umtprd o modo arquivos não liga e volta para rede (nunca sem console)
+  mkdir -p /tmp/usb-teste-bin; printf '#!/bin/sh\nexit 1\n' > /tmp/usb-teste-bin/umtprd; chmod +x /tmp/usb-teste-bin/umtprd
+  PATH=/tmp/usb-teste-bin:$PATH usb-modo arquivos 2>/dev/null; rc=$?; espera_conf
+  passo M8 "falha no modo novo volta para rede" $(ok "$([ $rc = 3 ] && [ "$(cat /tmp/usb-modo)" = rede ] && [ "$(funcoes)" = "acm.GS0 ecm.usb0" ] && echo s)") "rc=$rc modo=$(cat /tmp/usb-modo)"
+  rm -rf /tmp/usb-teste-bin
+  # internet de reserva pelo cabo (usb_internet)
+  ant=$(usb-modo estado | sed -n 's/^internet: //p')
+  usb-modo internet 1
+  r1=$(ip route | grep -cE "default via 192.168.7.1 dev usb0 +metric 500"); d1=$(grep -c "# usb0$" /etc/resolv.conf)
+  wl=$(ip route | grep "^default" | head -1)
+  usb-modo internet 0
+  r0=$(ip route | grep -c "via 192.168.7.1"); d0=$(grep -c "# usb0$" /etc/resolv.conf)
+  passo M9 "internet do PC: rota métrica 500 + DNS, e some ao desligar" $(ok "$([ $r1 = 1 ] && [ $d1 = 1 ] && [ $r0 = 0 ] && [ $d0 = 0 ] && echo s)") "liga=$r1/$d1 desliga=$r0/$d0; 1ª rota: $wl"
+  [ "$ant" = 1 ] && usb-modo internet 1
+  passo M10 "estado final: rede, UDC configurado" $(ok "$([ "$(cat /tmp/usb-modo)" = rede ] && [ "$(estado_udc)" = configured ] && echo s)") "udc=$(estado_udc)"
+}
+
+janela() { n=0; while [ $n -lt 50 ]; do w=$(xdotool search --classname "$1" 2>/dev/null | tail -1); [ -n "$w" ] && { echo $w; return; }; sleep 0.1; n=$((n + 1)); done; }
+campo() { sed -n "s/^$1=//p" $EST; }
+relatorios() { hexdump -v -e '9/1 "%02x " "\n"' $OUT 2>/dev/null; }
+app() {
+  OUT=/tmp/usb-teste-rel.bin EST=/tmp/usb-teste-tp.estado; rm -f $OUT $EST
+  killall touchpad-pc 2>/dev/null; sleep 0.3
+  TOUCHPAD_SAIDA=$OUT TOUCHPAD_ESTADO=$EST TOUCHPAD_LAYOUT=br touchpad-pc </dev/null >/tmp/usb-teste-tp.log 2>&1 &
+  P=$!; w=$(janela touchpad-pc); sleep 1
+  passo A1 "janela do Teclado e touchpad abre" $(ok "$w") "janela=$w"
+  [ -s $EST ] || sleep 1
+  set -- $(campo origem); OX=${1:-0}; OY=${2:-0}
+  set -- $(campo pad); PX=$((OX + ${1:-0})); PY=$((OY + ${2:-0})); PW=${3:-0}; PH=${4:-0}
+  passo A2 "estado com as zonas (pad ${PW}x${PH})" $(ok "$([ "$PW" -gt 200 ] && [ "$PH" -gt 150 ] && echo s)")
+  cx=$((PX + PW / 2)); cy=$((PY + PH / 2))
+  # arrastar 120 px para a direita, em passos
+  : > $OUT
+  xdotool mousemove $((cx - 60)) $cy mousedown 1; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do xdotool mousemove $((cx - 60 + i * 10)) $cy; sleep 0.03; done; xdotool mouseup 1; sleep 0.5
+  sx=$(relatorios | while read a b c e f r; do [ "$a" = 02 ] || continue; x=$((0x$c)); [ $x -gt 127 ] && x=$((x - 256)); echo $x; done | { s=0; while read x; do s=$((s + x)); done; echo $s; })
+  cl=$(relatorios | grep -c "^02 01")
+  passo A3 "arrastar no pad move o ponteiro (Δx>0) sem clicar" $(ok "$([ "$sx" -gt 60 ] && [ "$cl" = 0 ] && echo s)") "Δx=$sx relatórios=$(relatorios | wc -l)"
+  : > $OUT; xdotool mousemove $cx $cy click 1; sleep 0.5
+  passo A4 "toque curto no pad = clique esquerdo" $(ok "$(relatorios | grep -q '^02 01 00 00 00' && relatorios | grep -q '^02 00 00 00 00' && echo s)") "$(relatorios | tr '\n' '|')"
+  set -- $(campo rola); RX=$((OX + ${1:-0} + ${3:-0} / 2)); RY=$((OY + ${2:-0} + 40))
+  : > $OUT; xdotool mousemove $RX $RY mousedown 1; for i in 1 2 3 4 5 6; do xdotool mousemove $RX $((RY + i * 12)); sleep 0.03; done; xdotool mouseup 1; sleep 0.5
+  rd=$(relatorios | grep -c "^02 00 00 00 ff")
+  passo A5 "faixa da direita rola (roda −1 por 18 px)" $(ok "$([ "$rd" -ge 3 ] && echo s)") "$rd passos de roda"
+  BY=$((OY + $(campo botoes_y))); W=$(campo W)
+  : > $OUT; xdotool mousemove $((OX + W * 5 / 6)) $BY click 1; sleep 0.5
+  passo A6 "botão Direito" $(ok "$(relatorios | grep -q '^02 02' && relatorios | tail -1 | grep -q '^02 00' && echo s)") "$(relatorios | tr '\n' '|')"
+  : > $OUT; xdotool windowfocus $w 2>/dev/null; xdotool type --delay 60 'Ab1/ç'; sleep 0.8
+  seq=$(relatorios | awk '$1=="01" && $4!="00" {printf "%s:%s ", $2, $4}')
+  passo A7 "texto pelo teclado do X vira teclas HID (ABNT2)" $(ok "$([ "$seq" = "02:04 00:05 00:1e 00:87 00:33 " ] && echo s)") "$seq"
+  BAR=$((OY + $(campo barra_y)))
+  : > $OUT; xdotool mousemove $((OX + 8 + (W - 16) * 7 / 14)) $BAR click 1; sleep 0.5
+  passo A8 "botão Enter da barra" $(ok "$(relatorios | grep -q '^01 00 00 28' && echo s)")
+  xdotool mousemove $((OX + 8 + (W - 16) * 11 / 14)) $BAR click 1; sleep 0.5
+  : > $OUT; xdotool type --delay 60 '/'; sleep 0.5; lay=$(campo layout)
+  passo A9 "layout US: / na tecla 0x38" $(ok "$([ "$lay" = us ] && relatorios | grep -q '^01 00 00 38' && echo s)") "layout=$lay $(relatorios | head -1)"
+  xdotool mousemove $((OX + 8 + (W - 16) * 11 / 14)) $BAR click 1; sleep 0.5   # volta para ABNT2
+  passo A10 "layout volta para ABNT2" $(ok "$([ "$(campo layout)" = br ] && echo s)")
+  xdotool mousemove 2 2; sleep 1
+  a=$(tiques $P); f0=$(sed -n 's/^processes //p' /proc/stat); sleep 10; b=$(tiques $P); f1=$(sed -n 's/^processes //p' /proc/stat)
+  passo A11 "repouso: ≤ 2 tiques em 10 s" $(ok "$([ $((b - a)) -le 2 ] && echo s)") "$((b - a)) tiques, $((f1 - f0)) forks no sistema"
+  : > $OUT; xdotool mousemove $((OX + W / 2)) $BY click 1; sleep 0.4   # Arrastar ligado (botão esquerdo preso)
+  t0=$(date +%s); kill -TERM $P; n=0; while kill -0 $P 2>/dev/null && [ $n -lt 30 ]; do sleep 0.1; n=$((n + 1)); done
+  passo A12 "SIGTERM: sai em < 3 s e solta o botão" $(ok "$(! kill -0 $P 2>/dev/null && relatorios | tail -2 | grep -q '^02 00' && echo s)") "$((n * 100)) ms; $(relatorios | tail -2 | tr '\n' '|')"
+  rm -f $OUT $EST
+}
+
+aviso() {
+  EST=/tmp/usb-teste-av.estado; rm -f $EST
+  usb-modo rede >/dev/null 2>&1; pad0=$(usb-modo padrao)
+  killall usb-aviso 2>/dev/null; sleep 0.3
+  USB_AVISO_ESTADO=$EST usb-aviso </dev/null >/dev/null 2>&1 &
+  P=$!; w=$(janela usb-aviso); sleep 1
+  passo V1 "painel \"Conectado ao computador\" abre com Rede marcada" $(ok "$([ -n "$w" ] && grep -q '^atual=rede' $EST && [ $(grep -c '^zona=1[0-3] ' $EST) = 4 ] && echo s)") "janela=$w"
+  set -- $(sed -n 's/^zona=10 //p' $EST)
+  xdotool mousemove $(( ${1%.*} + ${3%.*} / 2 )) $(( ${2%.*} + ${4%.*} / 2 )) click 1
+  n=0; while kill -0 $P 2>/dev/null && [ $n -lt 80 ]; do sleep 0.1; n=$((n + 1)); done
+  passo V2 "tocar Carregar troca o modo e vira padrão" $(ok "$([ "$(cat /tmp/usb-modo)" = carga ] && [ "$(usb-modo padrao)" = carga ] && ! kill -0 $P 2>/dev/null && echo s)") "modo=$(cat /tmp/usb-modo) padrão=$(usb-modo padrao)"
+  usb-modo padrao rede; usb-modo rede >/dev/null 2>&1
+  # vigia: reconexão "de verdade" (UDC desligado e religado sem o usb-modo) abre o painel e aplica o padrão
+  pidof usb-aviso >/dev/null && killall usb-aviso; sleep 0.3
+  touch /tmp/usb-aviso.visto
+  ( exec usb-aviso --vigia </dev/null >/dev/null 2>&1 ) & sleep 1
+  VP=$(pidof usb-aviso | awk '{print $NF}')
+  echo 0 > /tmp/usb-modo.troca
+  usb-modo padrao hid
+  u=$(cat $G/UDC); echo "" > $G/UDC; sleep 1; echo "$u" > $G/UDC
+  w=""; n=0; while [ -z "$w" ] && [ $n -lt 80 ]; do w=$(xdotool search --classname usb-aviso 2>/dev/null | tail -1); sleep 0.1; n=$((n + 1)); done
+  sleep 1
+  passo V3 "vigia: PC conectado → padrão aplicado (hid) e painel aberto" $(ok "$([ -n "$w" ] && [ "$(cat /tmp/usb-modo)" = hid ] && echo s)") "janela=$w modo=$(cat /tmp/usb-modo) em $((n * 100)) ms"
+  for p in $(pidof usb-aviso); do [ "$p" = "$VP" ] || kill $p; done
+  usb-modo padrao rede; usb-modo rede >/dev/null 2>&1; sleep 2
+  n0=$(xdotool search --classname usb-aviso 2>/dev/null | wc -l)
+  passo V4 "troca pelo usb-modo não reabre o painel" $(ok "$([ "$n0" = 0 ] && echo s)") "$n0 janelas"
+  a=$(tiques $VP); sleep 10; b=$(tiques $VP)
+  passo V5 "vigia parado: 0 tiques em 10 s" $(ok "$([ $((b - a)) -le 0 ] && echo s)") "$((b - a)) tiques"
+  kill $VP 2>/dev/null
+  [ "$pad0" = rede ] || usb-modo padrao "$pad0"
+  # o vigia da sessão (gancho de serviços) volta
+  [ -x /usr/lib/estacao/servicos/usb-aviso ] && /usr/lib/estacao/servicos/usb-aviso
+}
+
+echo "usb-teste $(date '+%d/%m %H:%M:%S') build $(cat /etc/estacao-build 2>/dev/null) ${1:-tudo}" > $R
+case "${1:-tudo}" in
+modos) modos ;; app) app ;; aviso) aviso ;;
+tudo) modos; app; aviso ;;
+esac
+usb-modo rede >/dev/null 2>&1   # sempre termina em rede (o 18 e os outros testes usam o cabo)
+T=$((OK + FALHA)); echo "RESULTADO $OK/$T ($((T ? OK * 100 / T : 0))%)" >> $R
+cat $R
+[ $FALHA = 0 ]
