@@ -1,0 +1,27 @@
+# brisa-usb — catálogo "en" (texto em português<TAB>tradução). scripts/idioma.py extrair/verificar.
+# Instalado como touchpad-pc.txt e usb-aviso.txt (brisa-usb.mk).
+Vel %d	Speed %d
+rolar	scroll
+Carregar	Charge
+Arquivos	Files
+Rede	Network
+desligado	off
+O cabo USB está no modo "%s".	The USB cable is in "%s" mode.
+Para usar o tablet como teclado e touchpad do computador, ligue o modo Teclado e touchpad.	To use the tablet as the computer's keyboard and touchpad, turn on Keyboard and touchpad mode.
+Ligar agora	Turn on now
+Conectado ao computador	Connected to a computer
+Sem computador: ligue o cabo num PC	No computer: plug the cable into a PC
+Arraste para mover o ponteiro · toque para clicar	Drag to move the pointer · tap to click
+Esquerdo	Left
+Arrastando	Dragging
+Arrastar	Drag
+Direito	Right
+Teclado e touchpad	Keyboard and touchpad
+só carrega a bateria	only charges the battery
+fotos e documentos (MTP)	photos and documents (MTP)
+SSH e internet pelo cabo	SSH and internet over the cable
+controlar o computador	control the computer
+Usar o cabo USB para:	Use the USB cable for:
+Trocando…	Switching…
+em uso	in use
+A escolha fica como padrão. O console de emergência fica ligado em todos.	The choice becomes the default. The emergency console stays on in all modes.
