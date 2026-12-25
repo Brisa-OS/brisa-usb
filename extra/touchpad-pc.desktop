@@ -6,3 +6,6 @@ Name[en]=Keyboard and touchpad
 Comment[en]=Use the tablet as the computer's keyboard and touchpad, over the USB cable.
 X-Categoria=Utilitários
 Exec=unico 'touchpad-pc' touchpad-pc
+X-Cortina=1
+X-Cortina-Nome=Touchpad
+X-Cortina-Nome[en]=Touchpad

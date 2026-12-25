@@ -112,10 +112,15 @@ static void desenha(void) {
         zona(bx, by, bw, bh, z);
     }
     double fy = py + ph - 56;
-    est_cor(cr, T.texto2, 1); est_texto(cr, _("A escolha fica como padrão. O console de emergência fica ligado em todos."), px + 18, fy + 30, 11.5, 0, 0, pw - 180);
+    {   /* F6 (24/12): a nota quebra em 2 linhas quando não cabe (encolhia até 8 px) */
+        const char *nt = _("A escolha fica como padrão. O console de emergência fica ligado em todos.");
+        est_cor(cr, T.texto2, 1);
+        if (est_mede(cr, nt, 11.5, 0) <= pw - 180) est_texto(cr, nt, px + 18, fy + 30, 11.5, 0, 0, pw - 180);
+        else est_texto_caixa(cr, nt, px + 18, fy + 28 - est_entrelinha(11.5), pw - 180, 11.5, 0, 2, 0);
+    }
     est_pilula(cr, px + pw - 146, fy + 4, 130, 46, _("Fechar"), "#8a9bb0", apertado == Z_FECHAR, 15);
     zona(px + pw - 150, fy, 138, 56, Z_FECHAR);
-    cairo_pop_group_to_source(cr); cairo_paint(cr); cairo_surface_flush(sup); XFlush(d);
+    cairo_pop_group_to_source(cr); cairo_paint(cr); cairo_surface_flush(sup); if (d) XFlush(d);
     publica(px, py, pw, ph);
 }
 static void copia_tela(Window raiz) {   /* mesmo fundo escurecido do menu-energia */
@@ -178,6 +183,14 @@ static int painel(void) {
 }
 
 int main(int argc, char **argv) {
+    EST_TEXTO_RESPONSIVO = 1;   /* F6 (24/12): rótulos com limite → curta/piso/"…" */
     if (argc > 1 && !strcmp(argv[1], "--vigia")) return vigia();
+    if (getenv("USB_AVISO_PNG")) {   /* F6 (24/12): prévia sem X (fundo preto); USB_AVISO_W/_H */
+        tema_carrega(); idioma_inicia("usb-aviso"); snprintf(atual, sizeof atual, "rede");
+        if (getenv("USB_AVISO_W")) W = atoi(getenv("USB_AVISO_W"));
+        if (getenv("USB_AVISO_H")) H = atoi(getenv("USB_AVISO_H"));
+        sup = cairo_image_surface_create(CAIRO_FORMAT_RGB24, W, H); cr = cairo_create(sup);
+        desenha(); cairo_surface_write_to_png(sup, getenv("USB_AVISO_PNG")); return 0;
+    }
     return painel();
 }
