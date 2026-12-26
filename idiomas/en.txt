@@ -24,4 +24,7 @@ controlar o computador	control the computer
 Usar o cabo USB para:	Use the USB cable for:
 Trocando…	Switching…
 em uso	in use
-A escolha fica como padrão. O console de emergência fica ligado em todos.	The choice becomes the default. The emergency console stays on in all modes.
+# 0.2 (25/12): escolha só desta conexão; "Sempre usar este modo" grava o padrão
+Sempre usar este modo	Always use this mode
+vira o padrão ao conectar	becomes the default when connecting
+desligado: vale só para esta conexão	off: this connection only

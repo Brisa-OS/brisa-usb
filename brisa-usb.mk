@@ -3,7 +3,7 @@
 # touchpad-pc (o tablet como teclado e touchpad do PC pelo HID) e usb-teste. O usb-modo (troca do gadget) fica no
 # rootfs_overlay; o MTP é o umtprd do Buildroot (selecionado no Config.in).
 ################################################################################
-BRISA_USB_VERSION = 0.2
+BRISA_USB_VERSION = 0.3
 BRISA_USB_SITE = $(BR2_EXTERNAL_AINOL_PATH)/package/brisa-usb/src
 BRISA_USB_SITE_METHOD = local
 BRISA_USB_LICENSE = GPL-3.0+

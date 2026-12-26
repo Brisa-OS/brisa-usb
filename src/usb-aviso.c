@@ -7,8 +7,12 @@
  *                       reconexão causada por uma troca de modo (/tmp/usb-modo.troca, < 10 s) não conta.
  *   usb-aviso           o painel: flutuante sobre a tela escurecida (como o menu do Power), 4 escolhas grandes
  *                       (Carregar / Arquivos / Rede / Teclado e touchpad), a atual marcada. Tocar troca ao vivo
- *                       (usb-modo), grava como padrão e, em Teclado e touchpad, abre o app. Fora/Fechar/30 s fecha.
+ *                       (usb-modo) e, em Teclado e touchpad, abre o app. Fora/Fechar/30 s fecha.
  *                       USB_AVISO_ESTADO=arquivo publica as zonas (teste automático).
+ * 0.2 (25/12, usb_padrao virou "carga" sozinho 2×): a escolha vale SÓ PARA ESTA CONEXÃO; o padrão só muda com a chave
+ *   "Sempre usar este modo" ligada (desligada a cada abertura). Toque só curto e parado (est_gesto: ≤ 12 px, ≤ 400 ms, sem
+ *   emenda de rolagem) e nada nos primeiros 800 ms (USB_AVISO_ESPERA_MS) depois de abrir: o painel aparece por cima do
+ *   que o dedo estava fazendo. O vigia que (re)começa com o cabo já ligado (X reiniciado) não trata isso como conexão nova.
  */
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -48,6 +52,9 @@ static int vigia(void) {
     int fd = open(p, O_RDONLY | O_CLOEXEC); if (fd < 0) return 0;
     char ant[32] = "", est[32];
     int primeira = access("/tmp/usb-aviso.visto", F_OK) != 0;   /* cabo já ligado no boot: avisa uma vez por boot */
+    if (!primeira) {   /* 25/12: vigia religado (X reiniciado, teste) com o cabo já ligado: o estado atual não é conexão nova */
+        ssize_t n = read(fd, ant, sizeof ant - 1); ant[n > 0 ? n : 0] = 0; ant[strcspn(ant, "\n")] = 0;
+    }
     for (;;) {
         lseek(fd, 0, SEEK_SET); ssize_t n = read(fd, est, sizeof est - 1); est[n > 0 ? n : 0] = 0; est[strcspn(est, "\n")] = 0;
         int ligou = !strcmp(est, "configured") && (strcmp(ant, "configured") || primeira);
@@ -75,12 +82,12 @@ static int vigia(void) {
 /* ------------------------------------------------------------------ painel */
 static Display *d; static Window win; static int W = 800, H = 480;
 static cairo_surface_t *sup, *fundo; static cairo_t *cr;
-static int apertado, trocando = -1; static char atual[32];
-enum { Z_FORA = 1, Z_FECHAR = 2, Z_MODO = 10 };
+static int apertado, trocando = -1, sempre; static char atual[32];
+enum { Z_FORA = 1, Z_FECHAR = 2, Z_SEMPRE = 3, Z_MODO = 10 };
 static void publica(double px, double py, double pw, double ph) {
     const char *p = getenv("USB_AVISO_ESTADO"); if (!p || !*p) return;
     FILE *f = fopen(p, "w"); if (!f) return;
-    fprintf(f, "W=%d\nH=%d\npainel=%.0f %.0f %.0f %.0f\natual=%s\n", W, H, px, py, pw, ph, atual);
+    fprintf(f, "W=%d\nH=%d\npainel=%.0f %.0f %.0f %.0f\natual=%s\nsempre=%d\nversao=0.2\n", W, H, px, py, pw, ph, atual, sempre);
     for (int i = 0; i < est_nz; i++) fprintf(f, "zona=%d %.0f %.0f %.0f %.0f\n", est_z[i].id, est_z[i].x, est_z[i].y, est_z[i].w, est_z[i].h);
     fclose(f);
 }
@@ -112,11 +119,11 @@ static void desenha(void) {
         zona(bx, by, bw, bh, z);
     }
     double fy = py + ph - 56;
-    {   /* F6 (24/12): a nota quebra em 2 linhas quando não cabe (encolhia até 8 px) */
-        const char *nt = _("A escolha fica como padrão. O console de emergência fica ligado em todos.");
-        est_cor(cr, T.texto2, 1);
-        if (est_mede(cr, nt, 11.5, 0) <= pw - 180) est_texto(cr, nt, px + 18, fy + 30, 11.5, 0, 0, pw - 180);
-        else est_texto_caixa(cr, nt, px + 18, fy + 28 - est_entrelinha(11.5), pw - 180, 11.5, 0, 2, 0);
+    {   /* 0.2 (25/12): chave "Sempre usar este modo" (desligada = só esta conexão) no lugar da nota "a escolha fica como padrão" */
+        est_interruptor(cr, px + 12, fy + 28, sempre);
+        est_cor(cr, T.texto, 1); est_texto(cr, _("Sempre usar este modo"), px + 76, fy + 24, 14, 1, 0, pw - 250);
+        est_cor(cr, T.texto2, 1); est_texto(cr, sempre ? _("vira o padrão ao conectar") : _("desligado: vale só para esta conexão"), px + 76, fy + 43, 11.5, 0, 0, pw - 250);
+        zona(px + 8, fy, pw - 170, 56, Z_SEMPRE);
     }
     est_pilula(cr, px + pw - 146, fy + 4, 130, 46, _("Fechar"), "#8a9bb0", apertado == Z_FECHAR, 15);
     zona(px + pw - 150, fy, 138, 56, Z_FECHAR);
@@ -150,25 +157,33 @@ static int painel(void) {
     XSetWindowAttributes at = {0}; at.override_redirect = True; at.background_pixel = BlackPixel(d, scr);
     win = XCreateWindow(d, raiz, 0, 0, W, H, 0, CopyFromParent, InputOutput, CopyFromParent, CWOverrideRedirect | CWBackPixel, &at);
     XClassHint ch = {"usb-aviso", "usb-aviso"}; XSetClassHint(d, win, &ch);
-    XSelectInput(d, win, ExposureMask | ButtonPressMask | ButtonReleaseMask | KeyPressMask);
+    XSelectInput(d, win, ExposureMask | ButtonPressMask | ButtonReleaseMask | Button1MotionMask | KeyPressMask);
     XMapRaised(d, win);
-    XGrabPointer(d, win, False, ButtonPressMask | ButtonReleaseMask, GrabModeAsync, GrabModeAsync, None, None, CurrentTime);
+    XGrabPointer(d, win, False, ButtonPressMask | ButtonReleaseMask | Button1MotionMask, GrabModeAsync, GrabModeAsync, None, None, CurrentTime);
     sup = cairo_xlib_surface_create(d, win, DefaultVisual(d, scr), W, H); cr = cairo_create(sup);
-    time_t fim = time(NULL) + 30; int alvo = -1;
+    time_t fim = time(NULL) + 30; int alvo = -1; EstGesto g = {0};
+    const char *em = getenv("USB_AVISO_ESPERA_MS"); double aberto = uptime(), espera = (em && *em ? atoi(em) : 800) / 1000.0;
     for (;;) {
         while (XPending(d)) {
             XEvent e; XNextEvent(d, &e);
             if (e.type == KeyPress) return 0;
             if (e.type == Expose && e.xexpose.count == 0) desenha();
-            else if (e.type == ButtonPress && e.xbutton.button == 1) { alvo = zona_em(e.xbutton.x, e.xbutton.y); apertado = alvo; desenha(); fim = time(NULL) + 30; }
+            else if (e.type == ButtonPress && e.xbutton.button == 1) {
+                if (uptime() - aberto < espera) { alvo = -1; continue; }   /* o dedo que já vinha tocando outra coisa */
+                est_gesto_aperta(&g, &e.xbutton);
+                alvo = zona_em(e.xbutton.x, e.xbutton.y); apertado = alvo; desenha(); fim = time(NULL) + 30;
+            }
+            else if (e.type == MotionNotify) est_gesto_move(&g, e.xmotion.x, e.xmotion.y);
             else if (e.type == ButtonRelease && e.xbutton.button == 1) {
-                int z = zona_em(e.xbutton.x, e.xbutton.y); apertado = 0;
-                if (alvo >= 0 && z == alvo) {
+                int z = zona_em(e.xbutton.x, e.xbutton.y), clique = alvo >= 0 && est_gesto_clique(&g, &e.xbutton); apertado = 0;
+                if (alvo >= 0 && z == alvo && (clique || z == Z_FORA)) {
                     if (z == Z_FORA || z == Z_FECHAR) return 0;
+                    if (z == Z_SEMPRE) { sempre = !sempre; alvo = -1; desenha(); continue; }
                     if (z >= Z_MODO && z < Z_MODO + 4) {
-                        int i = z - Z_MODO; char c[128];
+                        int i = z - Z_MODO; char c[160];
                         trocando = i; desenha(); XSync(d, False);
-                        snprintf(c, sizeof c, "usb-modo %s >/dev/null 2>&1; usb-modo padrao %s", MODOS[i], MODOS[i]);
+                        if (sempre) snprintf(c, sizeof c, "usb-modo %s >/dev/null 2>&1; usb-modo padrao %s", MODOS[i], MODOS[i]);
+                        else snprintf(c, sizeof c, "usb-modo %s >/dev/null 2>&1", MODOS[i]);
                         est_sistema(c);
                         if (i == 3) est_executa("touchpad-pc");
                         return 0;

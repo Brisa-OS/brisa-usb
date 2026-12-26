@@ -4,12 +4,31 @@
 #                       que volta para rede, rota de internet; termina SEMPRE em "rede"
 #   usb-teste app       app "Teclado e touchpad" com relatórios num arquivo (TOUCHPAD_SAIDA): arrastar, tocar, rolar,
 #                       botões, texto pelo teclado do X (xdotool), layout, repouso, SIGTERM
-#   usb-teste aviso     painel "Conectado ao computador" (tocar Carregar troca o modo e o padrão) e o vigia (religar o
-#                       UDC sem troca abre o painel), repouso do vigia
+#   usb-teste aviso     painel "Conectado ao computador" e o vigia (religar o UDC sem troca abre o painel), repouso do
+#                       vigia. 25/12 (usb_padrao virou "carga" sozinho): tocar um modo troca SÓ a conexão; "Sempre usar
+#                       este modo" grava o padrão; rolar/segurar/deslizar sobre "Carregar" e o toque nos primeiros 800 ms
+#                       não fazem nada; o vigia religado com o cabo já ligado não abre o painel; o histórico persistente
+#                       (/mnt/sd/logs/usb-modo.log) registra quem gravou. O painel usa um usb-modo FALSO no PATH (só anota
+#                       as trocas ao vivo; padrao/estado vão ao verdadeiro).
 #   usb-teste [tudo]    os três
 # Relatório: /tmp/usb-teste.txt (PASSOU/FALHOU por passo). Rodar pela trava e pelo Wi-Fi (o cabo cai nas trocas):
 #   TABLET_VIA=wifi scripts/ssh-tablet.sh 'timeout 400 flock /tmp/tablet-teste.lock timeout 380 usb-teste'
+# 25/12: o teste NUNCA grava o estacao.conf real: usb-modo e usb-aviso seguem USB_CONF/EST_CONF = cópia em /tmp (antes,
+# duas rodadas juntas "devolviam" o carga/internet=1 uma da outra); no fim, o real é conferido (md5) e devolvido se mudou
+# (passo Z1). Uma rodada por vez (trava própria /tmp/usb-teste.lock).
 exec 3>&- 4>&- 5>&- 6>&- 7>&- 9>&-   # fds da trava (o flock do BusyBox não fecha no exec; docs/30 23/12)
+exec 6>/tmp/usb-teste.lock
+flock -n 6 || { echo "usb-teste: outra rodada em andamento"; exit 2; }
+REAL=/mnt/sd/estacao.conf; [ -e /mnt/sd/lost+found ] || REAL=/tmp/estacao.conf
+TC=/tmp/usb-teste.conf; cp "$REAL" $TC 2>/dev/null || : > $TC; cp $TC /tmp/usb-teste.conf.real
+M0=$(md5sum < "$REAL" 2>/dev/null)
+export USB_CONF=$TC EST_CONF=$TC USB_HIST=/tmp/usb-teste-hist.log; rm -f $USB_HIST
+UM=$(command -v usb-modo)   # o verdadeiro (ou o de TABLET_PATH)
+devolve() {   # o conf real como estava (só se mudou)
+  M1=$(md5sum < "$REAL" 2>/dev/null)
+  [ "$M0" = "$M1" ] || cp /tmp/usb-teste.conf.real "$REAL"
+}
+trap 'devolve; usb-modo rede >/dev/null 2>&1; exit 3' INT TERM HUP
 export DISPLAY=${DISPLAY:-:0} LANG=C.UTF-8 LC_ALL=C.UTF-8   # xdotool type com acento precisa de locale UTF-8
 R=/tmp/usb-teste.txt; OK=0; FALHA=0
 passo() {   # passo ID "descrição" condição(0/1) "detalhe"
@@ -104,23 +123,60 @@ app() {
   rm -f $OUT $EST
 }
 
+fake_log() { cat /tmp/usb-teste-fake.log 2>/dev/null | tr '\n' '|'; }
+fake_troca() { grep -qvE '^(padrao|estado|internet)' /tmp/usb-teste-fake.log 2>/dev/null; }   # alguma troca ao vivo?
+abre_painel() {   # abre o painel com o usb-modo falso; $1 = espera antes de devolver (s)
+  rm -f $EST /tmp/usb-teste-fake.log
+  PATH=/tmp/usb-teste-bin:$PATH USB_AVISO_ESTADO=$EST usb-aviso </dev/null >/dev/null 2>&1 6>&- &
+  P=$!; w=$(janela usb-aviso); n=0; while [ ! -s $EST ] && [ $n -lt 40 ]; do sleep 0.05; n=$((n + 1)); done; sleep ${1:-1}
+}
+centro() { set -- $(sed -n "s/^zona=$1 //p" $EST); echo "$(( ${1%.*} + ${3%.*} / 2 )) $(( ${2%.*} + ${4%.*} / 2 ))"; }
+fecha_painel() { kill $P 2>/dev/null; n=0; while kill -0 $P 2>/dev/null && [ $n -lt 30 ]; do sleep 0.1; n=$((n + 1)); done; }
 aviso() {
   EST=/tmp/usb-teste-av.estado; rm -f $EST
-  usb-modo rede >/dev/null 2>&1; pad0=$(usb-modo padrao)
+  mkdir -p /tmp/usb-teste-bin
+  printf '#!/bin/sh\necho "$*" >> /tmp/usb-teste-fake.log\ncase "$1" in padrao|estado) exec %s "$@" ;; esac\nexit 0\n' "$UM" > /tmp/usb-teste-bin/usb-modo
+  chmod +x /tmp/usb-teste-bin/usb-modo
+  usb-modo rede >/dev/null 2>&1; usb-modo padrao rede; pad0=rede
   killall usb-aviso 2>/dev/null; sleep 0.3
-  USB_AVISO_ESTADO=$EST usb-aviso </dev/null >/dev/null 2>&1 &
-  P=$!; w=$(janela usb-aviso); sleep 1
-  passo V1 "painel \"Conectado ao computador\" abre com Rede marcada" $(ok "$([ -n "$w" ] && grep -q '^atual=rede' $EST && [ $(grep -c '^zona=1[0-3] ' $EST) = 4 ] && echo s)") "janela=$w"
-  set -- $(sed -n 's/^zona=10 //p' $EST)
-  xdotool mousemove $(( ${1%.*} + ${3%.*} / 2 )) $(( ${2%.*} + ${4%.*} / 2 )) click 1
+  abre_painel 0.05
+  # V7: toque logo depois de abrir (o dedo que já vinha tocando outra coisa): nada
+  set -- $(centro 10); xdotool mousemove $1 $2 click 1; sleep 0.6
+  passo V7 "toque nos primeiros 800 ms não troca nada" $(ok "$(! fake_troca && kill -0 $P 2>/dev/null && echo s)") "falso: $(fake_log)"
+  sleep 0.5
+  passo V1 "painel \"Conectado ao computador\" abre com Rede marcada e a chave Sempre desligada" $(ok "$([ -n "$w" ] && grep -q '^atual=rede' $EST && grep -q '^sempre=0' $EST && [ $(grep -c '^zona=1[0-3] ' $EST) = 4 ] && grep -q '^zona=3 ' $EST && echo s)") "janela=$w"
+  # V6: rolar, segurar e deslizar sobre Carregar: nada (o painel continua aberto)
+  set -- $(centro 10); X=$1; Y=$2; g=""
+  rm -f /tmp/usb-teste-fake.log
+  xdotool mousemove $X $((Y - 30)) mousedown 1; for i in 1 2 3 4 5 6; do xdotool mousemove $X $((Y - 30 + i * 10)); sleep 0.02; done; xdotool mouseup 1; sleep 0.5
+  fake_troca && g="$g rolar"
+  xdotool mousemove $((X - 30)) $Y mousedown 1; for i in 1 2 3 4 5 6; do xdotool mousemove $((X - 30 + i * 10)) $Y; sleep 0.02; done; xdotool mouseup 1; sleep 0.5
+  fake_troca && g="$g lado"
+  xdotool mousemove $X $Y mousedown 1; sleep 0.6; xdotool mouseup 1; sleep 0.5
+  fake_troca && g="$g segurar"
+  xdotool mousemove $X $((Y + 30)) mousedown 1 mousemove $X $((Y + 10)) mousemove $X $((Y - 10)) mouseup 1 sleep 0.06 mousemove $X $Y mousedown 1 sleep 0.05 mouseup 1; sleep 0.5
+  fake_troca && g="$g emenda"
+  passo V6 "rolar/deslizar/segurar/emenda sobre Carregar não troca nada" $(ok "$([ -z "$g" ] && kill -0 $P 2>/dev/null && echo s)") "trocaram:${g:- nenhum}; falso: $(fake_log)"
+  # V2: toque curto em Carregar troca SÓ a conexão (padrão continua rede)
+  rm -f /tmp/usb-teste-fake.log; xdotool mousemove $X $Y click 1
   n=0; while kill -0 $P 2>/dev/null && [ $n -lt 80 ]; do sleep 0.1; n=$((n + 1)); done
-  passo V2 "tocar Carregar troca o modo e vira padrão" $(ok "$([ "$(cat /tmp/usb-modo)" = carga ] && [ "$(usb-modo padrao)" = carga ] && ! kill -0 $P 2>/dev/null && echo s)") "modo=$(cat /tmp/usb-modo) padrão=$(usb-modo padrao)"
-  usb-modo padrao rede; usb-modo rede >/dev/null 2>&1
+  passo V2 "toque curto em Carregar troca só a conexão (padrão intacto)" $(ok "$(grep -qx carga /tmp/usb-teste-fake.log && ! grep -q '^padrao carga' /tmp/usb-teste-fake.log && [ "$(usb-modo padrao)" = rede ] && ! kill -0 $P 2>/dev/null && echo s)") "falso: $(fake_log) padrão=$(usb-modo padrao)"
+  # V2b: com "Sempre usar este modo" ligado, a escolha vira o padrão (e o histórico registra quem gravou)
+  abre_painel 1
+  set -- $(centro 3); xdotool mousemove $1 $2 click 1; sleep 0.5; s1=$(sed -n 's/^sempre=//p' $EST)
+  set -- $(centro 11); xdotool mousemove $1 $2 click 1
+  n=0; while kill -0 $P 2>/dev/null && [ $n -lt 80 ]; do sleep 0.1; n=$((n + 1)); done
+  passo V2b "Sempre usar este modo + Arquivos: troca e grava o padrão" $(ok "$([ "$s1" = 1 ] && grep -qx arquivos /tmp/usb-teste-fake.log && [ "$(usb-modo padrao)" = arquivos ] && echo s)") "sempre=$s1 falso: $(fake_log) padrão=$(usb-modo padrao)"
+  h=$(tail -1 $USB_HIST 2>/dev/null)
+  passo V8 "histórico: data, antigo → novo e quem chamou (usb-aviso)" $(ok "$(echo "$h" | grep -q 'usb_padrao: rede -> arquivos por .*usb-aviso' && echo s)") "$h"
+  usb-modo padrao rede
   # vigia: reconexão "de verdade" (UDC desligado e religado sem o usb-modo) abre o painel e aplica o padrão
   pidof usb-aviso >/dev/null && killall usb-aviso; sleep 0.3
   touch /tmp/usb-aviso.visto
-  ( exec usb-aviso --vigia </dev/null >/dev/null 2>&1 ) & sleep 1
+  ( exec usb-aviso --vigia </dev/null >/dev/null 2>&1 6>&- ) & sleep 1
   VP=$(pidof usb-aviso | awk '{print $NF}')
+  sleep 2; n9=$(xdotool search --classname usb-aviso 2>/dev/null | wc -l)
+  passo V9 "vigia religado com o cabo já ligado: não abre o painel nem troca" $(ok "$([ "$n9" = 0 ] && [ "$(cat /tmp/usb-modo)" = rede ] && echo s)") "$n9 janelas, modo=$(cat /tmp/usb-modo)"
   echo 0 > /tmp/usb-modo.troca
   usb-modo padrao hid
   u=$(cat $G/UDC); echo "" > $G/UDC; sleep 1; echo "$u" > $G/UDC
@@ -134,9 +190,9 @@ aviso() {
   a=$(tiques $VP); sleep 10; b=$(tiques $VP)
   passo V5 "vigia parado: 0 tiques em 10 s" $(ok "$([ $((b - a)) -le 0 ] && echo s)") "$((b - a)) tiques"
   kill $VP 2>/dev/null
-  [ "$pad0" = rede ] || usb-modo padrao "$pad0"
-  # o vigia da sessão (gancho de serviços) volta
-  [ -x /usr/lib/estacao/servicos/usb-aviso ] && /usr/lib/estacao/servicos/usb-aviso
+  rm -rf /tmp/usb-teste-bin /tmp/usb-teste-fake.log
+  # o vigia da sessão (gancho de serviços) volta, com o conf de verdade e sem a trava deste teste
+  [ -x /usr/lib/estacao/servicos/usb-aviso ] && ( unset USB_CONF EST_CONF USB_HIST; exec /usr/lib/estacao/servicos/usb-aviso 6>&- )
 }
 
 echo "usb-teste $(date '+%d/%m %H:%M:%S') build $(cat /etc/estacao-build 2>/dev/null) ${1:-tudo}" > $R
@@ -145,6 +201,10 @@ modos) modos ;; app) app ;; aviso) aviso ;;
 tudo) modos; app; aviso ;;
 esac
 usb-modo rede >/dev/null 2>&1   # sempre termina em rede (o 18 e os outros testes usam o cabo)
+trap - INT TERM HUP
+M1=$(md5sum < "$REAL" 2>/dev/null)
+passo Z1 "estacao.conf real intacto (o teste usa a cópia $TC)" $(ok "$([ "$M0" = "$M1" ] && echo s)") "$( [ "$M0" = "$M1" ] && echo md5 igual || echo 'MUDOU: original devolvido')"
+devolve
 T=$((OK + FALHA)); echo "RESULTADO $OK/$T ($((T ? OK * 100 / T : 0))%)" >> $R
 cat $R
 [ $FALHA = 0 ]

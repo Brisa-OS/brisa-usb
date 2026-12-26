@@ -15,7 +15,10 @@
 #                       "Teclado e touchpad" (touchpad-pc). 5 IN: cabe.
 #   usb-modo estado     modo, padrão, controlador (UDC), conectado (configured), funções, usb0
 #   usb-modo padrao [M] mostra/grava o modo lembrado (usb_padrao no estacao.conf; aplicado ao conectar num PC pelo
-#                       usb-aviso; o boot sempre sobe em "rede", para o console e a rede do cabo valerem desde o início)
+#                       usb-aviso; o boot sempre sobe em "rede", para o console e a rede do cabo valerem desde o início).
+#                       25/12: só uma escolha explícita grava ("Sempre usar este modo" no aviso, "Usar o atual como
+#                       padrão" nas Configurações); toda gravação (padrão e internet) fica no histórico persistente
+#                       /mnt/sd/logs/usb-modo.log (data, antigo → novo, cadeia de processos que chamou).
 #   usb-modo internet   reaplica a rota/DNS de reserva conforme usb_internet
 # Troca ao vivo: desliga o UDC, troca os links da configuração, religa. Se o modo novo não ligar, volta para "rede".
 # Mesmo VID:PID do g_serial (0525:a4a7) em todos os modos: a regra do notebook contra o ModemManager e o entra-fel.sh
@@ -27,8 +30,10 @@ C=$G/configs/c.1
 IP=192.168.7.2/30
 GW=192.168.7.1
 FFS=/dev/ffs-mtp
-CONF=${USB_CONF:-/mnt/sd/estacao.conf}
+# 25/12: segue o EST_CONF (o conf isolado dos testes vale também para os filhos que chamam o usb-modo)
+CONF=${USB_CONF:-${EST_CONF:-/mnt/sd/estacao.conf}}
 LOG=/tmp/usb-modo.log
+HIST=${USB_HIST:-/mnt/sd/logs/usb-modo.log}
 RESOLV=/etc/resolv.conf
 
 log() { read up _ < /proc/uptime; echo "${up%.*} $*" >> $LOG; }
@@ -37,8 +42,24 @@ conf() {   # conf chave padrão  (builtins: sem processos)
   [ -r "$CONF" ] && while IFS='=' read -r _k _x; do [ "$_k" = "$1" ] && _v=$_x; done < "$CONF"
   echo "$_v"
 }
+quem() {   # cadeia de processos acima deste (comm do pai, avô, bisavô), sem processos novos
+  _q=""; _p=$PPID; _i=0
+  while [ "$_i" -lt 4 ] && [ "${_p:-0}" -gt 1 ]; do
+    read -r _c < /proc/$_p/comm 2>/dev/null || break
+    _q="$_q${_q:+<}$_c($_p)"; _pp=""
+    while read -r _k _v _; do [ "$_k" = PPid: ] && { _pp=$_v; break; }; done < /proc/$_p/status 2>/dev/null
+    _p=$_pp; _i=$((_i + 1))
+  done
+  echo "${_q:-?}"
+}
+historico() {   # historico chave antigo novo  (persistente; passou de 64 KB, fica com as últimas 200 linhas)
+  [ -d "${HIST%/*}" ] || return 0
+  if [ -f "$HIST" ]; then set -- "$@" $(wc -c < "$HIST"); [ "${4:-0}" -gt 65536 ] && { tail -n 200 "$HIST" > "$HIST.n" && mv "$HIST.n" "$HIST"; }; fi
+  echo "$(date '+%F %T') $1: ${2:-(nada)} -> $3 por $(quem) conf=$CONF" >> "$HIST"
+}
 conf_grava() {
   [ -w "${CONF%/*}" ] || return 1
+  _ant=$(conf "$1" ""); historico "$1" "$_ant" "$2"
   if grep -q "^$1=" "$CONF" 2>/dev/null; then sed -i "s|^$1=.*|$1=$2|" "$CONF"; else echo "$1=$2" >> "$CONF"; fi
 }
 cfgfs() {
